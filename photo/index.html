@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="bn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex"><meta name="referrer" content="no-referrer"><meta name="theme-color" content="#1d4ed8">
+<title>ছবি পাঠান — বাংলা টাইপ সহকারী</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:"Noto Sans Bengali",system-ui,sans-serif;background:#f3f5f9;color:#1c2534;font-size:17px;line-height:1.45}
+header{background:#1d4ed8;color:#fff;padding:14px 16px;font-weight:700;font-size:19px}
+main{padding:14px;max-width:560px;margin:auto;padding-bottom:40px}
+#st{padding:12px 14px;border-radius:12px;background:#fff;border-left:6px solid #9aa8bd;font-weight:600;margin-bottom:14px}
+#st.ok{border-color:#1f9d55;background:#e7f8ed}#st.warn{border-color:#e09a1a;background:#fff7e4}#st.bad{border-color:#d9442b;background:#fdecea}
+#st small{display:block;font-weight:400;font-size:14px;color:#4a566a;margin-top:2px}
+.big{display:block;width:100%;border:0;border-radius:16px;padding:20px;font:inherit;font-size:21px;font-weight:700;color:#fff;background:#1d4ed8;margin-bottom:12px}
+.big.g{background:#0f766e}.big:active{filter:brightness(.9)}
+#sum{font-weight:700;margin:16px 0 8px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+#clr{border:1px solid #c3ccd9;background:#fff;border-radius:8px;padding:6px 10px;font:inherit;font-size:14px}
+#list{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.it{position:relative;background:#fff;border-radius:10px;overflow:hidden;border:2px solid #dbe1ea}.it img{width:100%;height:110px;object-fit:cover;display:block}
+.it b{display:block;text-align:center;font-size:13px;padding:4px 2px;background:#eef1f6}
+.it.done{border-color:#1f9d55}.it.done b{background:#1f9d55;color:#fff}.it.send b{background:#1d4ed8;color:#fff}.it.cloud b{background:#dbeafe}
+.hidden{display:none!important}input[type=text]{width:100%;font:inherit;padding:12px;border:1px solid #c3ccd9;border-radius:10px;margin:8px 0}
+</style></head><body>
+<header>📷 ছবি কম্পিউটারে পাঠান</header>
+<main>
+<div id="pair" class="hidden"><div id="st0" style="background:#fff;border-radius:12px;padding:14px"><b>আগে কম্পিউটারের সাথে যুক্ত করুন</b>
+<p>কম্পিউটারে অ্যাপটা খুলে উপরে <b>📱 ফোন থেকে ছবি</b> চাপুন। যে QR কোড আসবে, সেটা ফোনের ক্যামেরা দিয়ে স্ক্যান করুন।</p>
+<p>অথবা কপি করা লিংকটা এখানে পেস্ট করুন:</p><input type="text" id="lnk" placeholder="https://…"><button class="big" id="lnkgo">যুক্ত করুন</button></div></div>
+<div id="app" class="hidden">
+<div id="st"></div>
+<button class="big" id="cam">📷 ছবি তুলুন</button>
+<button class="big g" id="gal">🖼 গ্যালারি থেকে দিন (একসাথে অনেক)</button>
+<input type="file" id="fc" accept="image/*" capture="environment" class="hidden"><input type="file" id="fg" accept="image/*" multiple class="hidden">
+<div id="sum"><span id="sumt"></span><button id="clr" class="hidden">তালিকা পরিষ্কার</button></div>
+<div id="list"></div>
+</div>
+</main>
+<script>
+"use strict";
+/* ================= phone <-> PC link (shared by the PC app and the phone page) =================
+   Signalling + small store-and-forward relay: ntfy. Photos go directly over WebRTC when possible.
+   Everything that passes the relay is AES-GCM encrypted with a key that is only in the QR code / link. */
+const Link=(()=>{
+ const RELAY=(localStorage.getItem("bts.relay")||"https://ntfy.sh").replace(/\/$/,"");
+ const ICE=[{urls:["stun:stun.l.google.com:19302","stun:stun.cloudflare.com:3478"]}];
+ const enc=new TextEncoder(),dec=new TextDecoder();
+ const b64=u=>{let s="";for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode(...u.subarray(i,i+8192));return btoa(s).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");};
+ const unb64=s=>{const b=atob(s.replace(/-/g,"+").replace(/_/g,"/"));const u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u;};
+ const rnd=n=>b64(crypto.getRandomValues(new Uint8Array(n)));
+ const wait=ms=>new Promise(r=>setTimeout(r,ms));
+ async function keys(secret){
+  const h=async p=>new Uint8Array(await crypto.subtle.digest("SHA-256",enc.encode(p+secret)));
+  const topic="bts"+[...(await h("topic:")).subarray(0,16)].map(x=>x.toString(16).padStart(2,"0")).join("");
+  return {topic,key:await crypto.subtle.importKey("raw",await h("key:"),"AES-GCM",false,["encrypt","decrypt"])};
+ }
+ async function seal(K,u8){const iv=crypto.getRandomValues(new Uint8Array(12));const c=new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv},K.key,u8));const o=new Uint8Array(12+c.length);o.set(iv);o.set(c,12);return o;}
+ async function unseal(K,u8){return new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:u8.subarray(0,12)},K.key,u8.subarray(12)));}
+ const pipe=async(u8,T)=>new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(T)).arrayBuffer());
+ async function check(r){if(!r.ok){const e=new Error("relay "+r.status);e.status=r.status;throw e;}return r;}
+ /* small control message; keep=true lets the other side read it later (12 h) */
+ async function post(K,obj,keep){
+  const z=await pipe(enc.encode(JSON.stringify(obj)),new CompressionStream("deflate-raw"));
+  await check(await fetch(`${RELAY}/${K.topic}?firebase=no${keep?"":"&cache=no"}`,{method:"POST",body:b64(await seal(K,z))}));
+ }
+ async function readMsg(K,text){return JSON.parse(dec.decode(await pipe(await unseal(K,unb64(text)),new DecompressionStream("deflate-raw"))));}
+ /* encrypted photo through the relay: [u32 length][json meta][jpeg] */
+ async function putFile(K,meta,blob){
+  const m=enc.encode(JSON.stringify(meta)),b=new Uint8Array(await blob.arrayBuffer());
+  const u=new Uint8Array(4+m.length+b.length);new DataView(u.buffer).setUint32(0,m.length);u.set(m,4);u.set(b,4+m.length);
+  await check(await fetch(`${RELAY}/${K.topic}?firebase=no&filename=p.bin`,{method:"PUT",body:new Blob([await seal(K,u)])}));
+ }
+ async function getFile(K,url){
+  if(!url.startsWith(RELAY+"/file/"))throw new Error("bad url");
+  const u=await unseal(K,new Uint8Array(await (await check(await fetch(url))).arrayBuffer()));
+  const n=new DataView(u.buffer,u.byteOffset).getUint32(0);
+  return {meta:JSON.parse(dec.decode(u.subarray(4,4+n))),blob:new Blob([u.subarray(4+n)],{type:"image/jpeg"})};
+ }
+ /* live subscription; reconnects by itself. since: "" or "3h" */
+ function listen(K,since,onMsg,onState){
+  let es=null,stop=false,back=5000,tm;const seen=new Set();
+  const open=()=>{if(stop)return;es=new EventSource(`${RELAY}/${K.topic}/sse${since?"?since="+since:""}`);
+   es.addEventListener("open",()=>{back=5000;onState&&onState(true);});
+   es.onmessage=async e=>{let m;try{m=JSON.parse(e.data);}catch(_){return;}if(m.event!=="message"||seen.has(m.id))return;seen.add(m.id);
+    try{if(m.attachment)await onMsg({t:"file",mid:m.id,url:m.attachment.url,expires:m.attachment.expires});else await onMsg(await readMsg(K,m.message));}catch(err){console.warn("link msg",err);}};
+   es.onerror=()=>{onState&&onState(false);if(es.readyState===2){clearTimeout(tm);tm=setTimeout(open,back);back=Math.min(back*2,120000);}};};
+  open();return ()=>{stop=true;clearTimeout(tm);es&&es.close();};
+ }
+ const newPC=()=>new RTCPeerConnection({iceServers:ICE});
+ async function gathered(pc){if(pc.iceGatheringState!=="complete")await Promise.race([new Promise(r=>pc.addEventListener("icegatheringstatechange",()=>pc.iceGatheringState==="complete"&&r())),wait(2500)]);return pc.localDescription.sdp;}
+ /* photo over an open data channel */
+ async function sendDC(dc,meta,blob){
+  dc.send(JSON.stringify(Object.assign({t:"f",size:blob.size},meta)));
+  const u=new Uint8Array(await blob.arrayBuffer());dc.bufferedAmountLowThreshold=262144;
+  for(let i=0;i<u.length;i+=16384){
+   if(dc.readyState!=="open")throw new Error("closed");
+   if(dc.bufferedAmount>1048576)await Promise.race([new Promise(r=>dc.addEventListener("bufferedamountlow",r,{once:true})),wait(20000).then(()=>{if(dc.bufferedAmount>1048576)throw new Error("stalled");})]);
+   dc.send(u.subarray(i,i+16384));}
+ }
+ return {keys,post,putFile,getFile,listen,newPC,gathered,sendDC,rnd,wait,RELAY};
+})();
+
+const $=s=>document.querySelector(s),bn=n=>String(n).replace(/\d/g,d=>"০১২৩৪৫৬৭৮৯"[d]);
+const RELAY_MAX=1950000,RELAY_TOTAL=18500000,H3=3*3600e3,CLOUD_TTL=2.6*3600e3;
+let K=null,items=[],pc=null,dc=null,connecting=null,failAt=0,fails=0,pumping=false,again=false,retryT=null,stopL=null,netOK=true,blockUntil=0,prep=0,why="";
+const acks=new Map(),answers=new Map();
+const me=localStorage.getItem("btsp.id")||Link.rnd(9);localStorage.setItem("btsp.id",me);
+/* photos wait in the phone's own storage until the PC says it has saved them */
+const DB={d:null,open(){return new Promise((ok,no)=>{const r=indexedDB.open("bts-phone",1);r.onupgradeneeded=()=>r.result.createObjectStore("items",{keyPath:"id"});r.onsuccess=()=>{this.d=r.result;ok();};r.onerror=()=>no(r.error);});},
+ run(m,f){return new Promise((ok,no)=>{const t=this.d.transaction("items",m),q=f(t.objectStore("items"));t.oncomplete=()=>ok(q&&q.result);t.onerror=()=>no(t.error);t.onabort=()=>no(t.error);});},
+ put(x){return this.run("readwrite",s=>s.put(x));},del(id){return this.run("readwrite",s=>s.delete(id));},all(){return this.run("readonly",s=>s.getAll());}};
+async function shrink(src,max,q,type){
+ let b;try{b=await createImageBitmap(src,{imageOrientation:"from-image"});}catch(e){b=await new Promise((ok,no)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=()=>no(new Error("ছবি খোলা যায়নি"));i.src=URL.createObjectURL(src);});}
+ const s=Math.min(1,max/Math.max(b.width,b.height)),c=document.createElement("canvas");c.width=Math.round(b.width*s);c.height=Math.round(b.height*s);
+ const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);x.imageSmoothingQuality="high";x.drawImage(b,0,0,c.width,c.height);b.close&&b.close();
+ if(type==="url")return c.toDataURL("image/jpeg",q);const o=await new Promise(r=>c.toBlob(r,"image/jpeg",q));if(!o)throw new Error("ছবি তৈরি করা যায়নি");return o;
+}
+async function add(files){
+ files=[...files];prep+=files.length;draw();
+ for(const f of files){
+  try{
+   // same size the PC app uses for reading, so nothing is lost and sending is fast
+   const blob=await shrink(f,2200,0.88),thumb=await shrink(blob,240,0.7,"url");
+   const n=(+localStorage.getItem("btsp.n")||0)+1;localStorage.setItem("btsp.n",n);
+   const x={id:me+"-"+Date.now().toString(36)+"-"+n,name:"phone-"+String(n).padStart(5,"0")+".jpg",blob,thumb,st:"wait",at:Date.now()};
+   await DB.put(x);items.push(x);
+  }catch(e){alertBar((f.name||"ছবি")+": "+e.message);}
+  prep--;draw();pump();
+ }
+}
+let barT;function alertBar(t){why=t;clearTimeout(barT);barT=setTimeout(()=>{why="";draw();},9000);draw();}
+function got(ids){for(const id of ids){const x=items.find(i=>i.id===id);if(x&&x.st!=="done"){x.st="done";x.blob=null;DB.put(x).catch(()=>{});}const a=acks.get(id);if(a){acks.delete(id);a();}}draw();}
+const live=()=>dc&&dc.readyState==="open";
+let epoch=0;const cut=new Set(); // cut: tells whoever waits on the connection that it is gone
+function drop(){if(pc){const p=pc;pc=null;dc=null;p.close();}cut.forEach(f=>f());cut.clear();draw();}
+const gone=()=>new Promise(r=>cut.add(()=>r(null)));
+async function connect(){
+ if(live())return "open";if(connecting)return connecting;
+ if(Date.now()-failAt<Math.min(20000*2**fails,300000))return why2;
+ const ep=epoch;
+ connecting=(async()=>{
+  drop();const lost=gone();const p=pc=Link.newPC(),c=p.createDataChannel("photos"),sid=Link.rnd(6);
+  const opened=new Promise(r=>{c.onopen=()=>r(true);});
+  c.onclose=()=>{if(pc===p)drop();};p.onconnectionstatechange=()=>{if(p.connectionState==="failed"&&pc===p)drop();};
+  c.onmessage=e=>{try{const m=JSON.parse(e.data);if(m.t==="ack")got(m.ids);}catch(_){}};
+  try{
+   await p.setLocalDescription(await p.createOffer());const sdp=await Link.gathered(p);
+   const ans=new Promise(r=>answers.set(sid,r));await Link.post(K,{t:"offer",from:me,sid,sdp});
+   const a=await Promise.race([ans,lost,Link.wait(9000)]);answers.delete(sid);
+   if(!a)return "nopc";
+   await p.setRemoteDescription({type:"answer",sdp:a});
+   if(await Promise.race([opened,lost,Link.wait(10000)])){dc=c;return "open";}return "nodirect";
+  }catch(e){return e.status===429?"limit":"net";}
+ })();
+ let r;try{r=await connecting;}finally{connecting=null;}
+ if(r==="open"){fails=0;failAt=0;}else{if(pc&&!live())drop();fails=Math.min(fails+1,4);failAt=Date.now();}
+ if(r!=="open"&&ep!==epoch){fails=0;failAt=0;return connect();} // the PC app was reopened meanwhile
+ why2=r;draw();return r;
+}
+let why2="";
+const relayLog=()=>JSON.parse(localStorage.getItem("btsp.relay")||"[]").filter(x=>Date.now()-x[0]<H3);
+async function viaRelay(x){
+ let b=x.blob;for(const [m,q] of [[2200,.78],[2000,.7],[1800,.6]]){if(b.size<=RELAY_MAX)break;b=await shrink(x.blob,m,q);}
+ const log=relayLog();if(b.size>RELAY_MAX||log.reduce((a,l)=>a+l[1],0)+b.size>RELAY_TOTAL)return false;
+ try{await Link.putFile(K,{id:x.id,name:x.name},b);}catch(e){if(e.status===429||e.status===413||e.status===507){blockUntil=Date.now()+10*60e3;return false;}throw e;}
+ log.push([Date.now(),b.size]);localStorage.setItem("btsp.relay",JSON.stringify(log));
+ if(x.st!=="done"){x.st="cloud";x.cloudAt=Date.now();await DB.put(x);}return true;
+}
+async function viaDirect(x){
+ const lost=gone(),c=dc,ack=new Promise(r=>acks.set(x.id,()=>r(true)));x.st="send";draw();
+ try{await Link.sendDC(c,{id:x.id,name:x.name},x.blob);
+  if(!await Promise.race([ack,lost,Link.wait(45000)]))throw new Error("no ack");
+ }catch(e){acks.delete(x.id);if(x.st==="send")x.st="wait";if(dc===c)drop();}
+}
+async function pump(){
+ if(pumping){again=true;return;}pumping=true;let lock=null;
+ try{
+  for(const x of items)if(x.st==="cloud"&&Date.now()-x.cloudAt>CLOUD_TTL){x.st="wait";}
+  let x;if(items.some(i=>i.st==="wait"))try{lock=await navigator.wakeLock.request("screen");}catch(_){}
+  while((x=items.find(i=>i.st==="wait"))){
+   const r=await connect();draw();
+   if(r==="open"){
+    await viaDirect(x);continue;}
+   if(r==="net"||r==="limit"||!navigator.onLine)break;
+   if(Date.now()<blockUntil)break;
+   x.up=true;draw();let ok;try{ok=await viaRelay(x);}catch(e){console.warn(e);ok=null;}finally{x.up=false;}
+   if(!ok){break;}draw();
+  }
+  if(!items.some(i=>i.st==="wait"))await connect();
+ }finally{pumping=false;lock&&lock.release().catch(()=>{});draw();}
+ if(again){again=false;return pump();}
+ clearTimeout(retryT);if(!live()&&items.some(i=>i.st==="wait"||i.st==="cloud")&&!document.hidden)retryT=setTimeout(pump,Math.min(20000*2**fails,300000)+500);
+}
+function draw(){
+ const n=s=>items.filter(i=>i.st===s).length,w=n("wait")+n("send"),c=n("cloud"),d=n("done");
+ const st=$("#st");let k="",t="",s="";
+ if(why){k="bad";t=why;}
+ else if(!navigator.onLine){k="bad";t="ফোনে ইন্টারনেট নেই";s="ছবি তুলে রাখুন, ইন্টারনেট এলে নিজে থেকেই যাবে।";}
+ else if(live()){k="ok";t="✔ কম্পিউটারের সাথে সরাসরি যুক্ত";s=w?"ছবি যাচ্ছে, পেজটা খোলা রাখুন।":"ছবি দিলেই চলে যাবে।";}
+ else if(connecting){t="কম্পিউটার খোঁজা হচ্ছে…";}
+ else if(why2==="nopc"){k="warn";t="কম্পিউটারে অ্যাপটা খোলা পাওয়া যায়নি";s=w?"কম্পিউটারে অ্যাপ খুলুন, আর এই পেজটা খোলা রাখুন। বাকি ছবি তখন নিজে থেকেই যাবে।":c?"ছবি অনলাইনে জমা আছে। ৩ ঘণ্টার মধ্যে কম্পিউটারে অ্যাপ খুললেই চলে যাবে।":"কম্পিউটারে অ্যাপটা খুলুন।";}
+ else if(why2==="nodirect"){k="warn";t="কম্পিউটার চালু আছে, ছবি ইন্টারনেট ঘুরে যাচ্ছে";s=w&&!pumping?"অনলাইনে জমার সীমা শেষ। ফোন আর কম্পিউটার একই Wi-Fi-তে আনুন, বাকি ছবি সরাসরি চলে যাবে।":"একই Wi-Fi-তে থাকলে আরও দ্রুত যাবে।";}
+ else if(why2){k="warn";t=why2==="limit"?"সংযোগের আজকের ফ্রি সীমা শেষ":"সংযোগ পাওয়া যাচ্ছে না";s="ছবি ফোনে জমা আছে, একটু পর নিজে থেকেই আবার চেষ্টা হবে।";}
+ else t="প্রস্তুত হচ্ছে…";
+ st.className=k;st.textContent=t;if(s){const e=document.createElement("small");e.textContent=s;st.append(e);}
+ $("#sumt").textContent=(prep?`${bn(prep)}টি তৈরি হচ্ছে · `:"")+(items.length?`${bn(d)}/${bn(items.length)} কম্পিউটারে পৌঁছেছে`+(c?` · ${bn(c)}টি অনলাইনে জমা`:""):prep?"":"এখনো কোনো ছবি দেওয়া হয়নি");
+ $("#clr").classList.toggle("hidden",!d);
+ const L=$("#list"),want=[...items].reverse();
+ for(const e of [...L.children])if(!items.some(i=>i.id===e.dataset.id))e.remove();
+ want.forEach((x,i)=>{let e=[...L.children].find(q=>q.dataset.id===x.id);if(!e){e=document.createElement("div");e.dataset.id=x.id;const im=new Image();im.src=x.thumb;im.alt="";e.append(im,document.createElement("b"));}
+  if(L.children[i]!==e)L.insertBefore(e,L.children[i]||null);
+  const u=x.st==="send"||x.up;e.className="it "+(u?"send":x.st);e.lastChild.textContent=u?"যাচ্ছে…":{wait:"অপেক্ষায়",cloud:"☁ অনলাইনে",done:"✔ পৌঁছেছে"}[x.st];});
+}
+async function start(secret){
+ localStorage.setItem("btsp.key",secret);if(stopL)stopL();drop();fails=0;failAt=0;why2="";
+ $("#pair").classList.add("hidden");$("#app").classList.remove("hidden");K=await Link.keys(secret);
+ stopL=Link.listen(K,items.some(i=>i.st==="cloud")?"12h":"",m=>{
+  if(m.t==="answer"&&m.to===me){const a=answers.get(m.sid);a&&a(m.sdp);}
+  else if(m.t==="ack"&&Array.isArray(m.ids))got(m.ids);
+  else if(m.t==="on"){epoch++;drop();fails=0;failAt=0;pump();} // the PC app was just opened
+ },on=>{netOK=on;});
+ await Link.wait(600);pump();
+}
+const keyOf=s=>{const m=/[#&]k=([\w-]{16,64})/.exec(s||"");return m&&m[1];};
+(async()=>{
+ try{await DB.open();items=(await DB.all()).filter(x=>x.st!=="done"||Date.now()-x.at<864e5).sort((a,b)=>a.at-b.at);for(const x of items)if(x.st==="send")x.st="wait";}
+ catch(e){DB.put=async()=>{};DB.del=async()=>{};alertBar("ফোনের স্টোরেজ খোলা যায়নি, ছবি পৌঁছানো পর্যন্ত পেজটা বন্ধ করবেন না।");}
+ navigator.storage&&navigator.storage.persist&&navigator.storage.persist().catch(()=>{});
+ const h=keyOf(location.hash);if(h)history.replaceState(null,"",location.pathname);
+ const k=h||localStorage.getItem("btsp.key");
+ if(h&&localStorage.getItem("btsp.key")&&h!==localStorage.getItem("btsp.key"))for(const x of items)if(x.st==="cloud")x.st="wait";
+ $("#cam").onclick=()=>$("#fc").click();$("#gal").onclick=()=>$("#fg").click();
+ for(const i of ["#fc","#fg"])$(i).onchange=e=>{const f=[...e.target.files];e.target.value="";add(f);};
+ $("#clr").onclick=()=>{items.filter(x=>x.st==="done").forEach(x=>DB.del(x.id));items=items.filter(x=>x.st!=="done");draw();};
+ $("#st").onclick=()=>{fails=0;failAt=0;blockUntil=0;pump();};
+ $("#lnkgo").onclick=()=>{const q=keyOf($("#lnk").value);if(q)start(q);else $("#lnk").placeholder="লিংকটা ঠিক নেই, আবার কপি করুন",$("#lnk").value="";};
+ window.addEventListener("hashchange",()=>{const q=keyOf(location.hash);if(q){history.replaceState(null,"",location.pathname);start(q);}});
+ window.addEventListener("online",()=>{fails=0;failAt=0;pump();});window.addEventListener("offline",draw);
+ document.addEventListener("visibilitychange",()=>{if(!document.hidden&&K){if(!live()){fails=0;failAt=0;}pump();}});
+ window.addEventListener("beforeunload",e=>{if(prep||items.some(x=>x.st==="wait"||x.st==="send")){e.preventDefault();e.returnValue="";}});
+ if(k){await start(k);}else $("#pair").classList.remove("hidden");draw();
+})();
+</script></body></html>
