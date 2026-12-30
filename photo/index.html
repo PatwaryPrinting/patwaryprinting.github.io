@@ -95,7 +95,7 @@ const Link=(()=>{
   dc.send(await sealMsg(K,Object.assign({t:"f",size:u.length},meta)));dc.bufferedAmountLowThreshold=262144;
   for(let i=0;i<u.length;i+=16384){
    if(dc.readyState!=="open")throw new Error("closed");
-   if(dc.bufferedAmount>1048576)await Promise.race([new Promise(r=>dc.addEventListener("bufferedamountlow",r,{once:true})),wait(20000).then(()=>{if(dc.bufferedAmount>1048576)throw new Error("stalled");})]);
+   if(dc.bufferedAmount>1048576)await Promise.race([new Promise(r=>dc.addEventListener("bufferedamountlow",r,{once:true})),wait(60000).then(()=>{if(dc.bufferedAmount>1048576)throw new Error("stalled");})]);
    dc.send(u.slice(i,i+16384));}
  }
  return {keys,presence,sealMsg,openMsg,openPhoto,sendPhoto,rnd,wait};
@@ -120,8 +120,8 @@ async function add(files){
  files=[...files];prep+=files.length;draw();
  for(const f of files){
   try{
-   // same size the PC app uses for reading, so nothing is lost and sending is fast
-   const blob=await shrink(f,2200,0.88),thumb=await shrink(blob,240,0.7,"url");
+   // big enough for tiny handwriting (client: keep good resolution), still quick to send
+   const blob=await shrink(f,3200,0.9),thumb=await shrink(blob,240,0.7,"url");
    const n=(+localStorage.getItem("btsp.n")||0)+1;localStorage.setItem("btsp.n",n);
    const x={id:me+"-"+Date.now().toString(36)+"-"+n,name:"phone-"+String(n).padStart(5,"0")+".jpg",blob,thumb,st:"wait",at:Date.now()};
    await DB.put(x);items.push(x);
@@ -162,7 +162,7 @@ async function viaDirect(x){
  const c=dc,lost=gone(),ack=new Promise(r=>acks.set(x.id,()=>r(true)));x.st="send";inAir++;draw();
  const back=()=>{acks.delete(x.id);if(x.st==="send")x.st="wait";inAir--;if(dc===c)drop();draw();};
  try{await Link.sendPhoto(K,c,{id:x.id,name:x.name},x.blob);}catch(e){back();return;}
- const done=Promise.race([ack,lost,Link.wait(45000)]).then(ok=>{if(ok){inAir--;}else back();});
+ const done=Promise.race([ack,lost,Link.wait(120000)]).then(ok=>{if(ok){inAir--;}else back();});
  if(inAir>=4)await Promise.race([done,new Promise(r=>{const t=setInterval(()=>{if(inAir<4){clearInterval(t);r();}},100);})]);
 }
 async function pump(){
