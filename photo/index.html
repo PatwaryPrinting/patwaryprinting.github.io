@@ -17,6 +17,7 @@ main{padding:14px;max-width:560px;margin:auto;padding-bottom:40px}
 #list{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 .it{position:relative;background:#fff;border-radius:10px;overflow:hidden;border:2px solid #dbe1ea}.it img{width:100%;height:110px;object-fit:cover;display:block}
 .it b{display:block;text-align:center;font-size:13px;padding:4px 2px;background:#eef1f6}
+.it .pg{position:absolute;left:0;top:0;height:5px;background:#1d4ed8}.it.bad{border-color:#d9442b}.it.bad b{background:#d9442b;color:#fff}.it.prep img{opacity:.35}
 .it.done{border-color:#1f9d55}.it.done b{background:#1f9d55;color:#fff}.it.send b{background:#1d4ed8;color:#fff}
 .hidden{display:none!important}input[type=text]{width:100%;font:inherit;padding:12px;border:1px solid #c3ccd9;border-radius:10px;margin:8px 0}
 </style></head><body>
@@ -89,51 +90,74 @@ const Link=(()=>{
  const sealMsg=async(K,o)=>b64(await seal(K,enc.encode(JSON.stringify(o))));
  const openMsg=async(K,t)=>JSON.parse(dec.decode(await unseal(K,unb64(t))));
  async function openPhoto(K,parts){return new Blob([await unseal(K,new Uint8Array(await new Blob(parts).arrayBuffer()))],{type:"image/jpeg"});}
- /* photo over an open data channel: sealed header, then the sealed photo in small chunks */
- async function sendPhoto(K,dc,meta,blob){
+ /* photo over an open data channel: sealed header, then the sealed photo in small chunks. alive() false = other side is gone */
+ async function sendPhoto(K,dc,meta,blob,alive){
   const u=await seal(K,new Uint8Array(await blob.arrayBuffer()));
   dc.send(await sealMsg(K,Object.assign({t:"f",size:u.length},meta)));dc.bufferedAmountLowThreshold=262144;
   for(let i=0;i<u.length;i+=16384){
+   while(dc.readyState==="open"&&dc.bufferedAmount>1048576){if(!alive())throw new Error("stalled");
+    await new Promise(r=>{const t=setTimeout(r,1000);dc.addEventListener("bufferedamountlow",()=>{clearTimeout(t);r();},{once:true});});}
    if(dc.readyState!=="open")throw new Error("closed");
-   if(dc.bufferedAmount>1048576)await Promise.race([new Promise(r=>dc.addEventListener("bufferedamountlow",r,{once:true})),wait(60000).then(()=>{if(dc.bufferedAmount>1048576)throw new Error("stalled");})]);
    dc.send(u.slice(i,i+16384));}
  }
- return {keys,presence,sealMsg,openMsg,openPhoto,sendPhoto,rnd,wait};
+ /* "lan" (same network), "direct" (over the internet, peer to peer) or "relay" (through a slow shared server) */
+ async function route(pc){
+  const S=await pc.getStats();let pair=null;S.forEach(x=>{if(x.type==="transport"&&x.selectedCandidatePairId)pair=S.get(x.selectedCandidatePairId);});
+  if(!pair)S.forEach(x=>{if(x.type==="candidate-pair"&&x.nominated&&x.state==="succeeded")pair=x;});
+  if(!pair)return "";const a=S.get(pair.localCandidateId)||{},b=S.get(pair.remoteCandidateId)||{},t=[a.candidateType,b.candidateType];
+  return t.includes("relay")?"relay":t.includes("srflx")?"direct":t.includes("prflx")&&!t.includes("host")?"direct":"lan";
+ }
+ return {keys,presence,sealMsg,openMsg,openPhoto,sendPhoto,route,rnd,wait};
 })();
 
 const $=s=>document.querySelector(s),bn=n=>String(n).replace(/\d/g,d=>"০১২৩৪৫৬৭৮৯"[d]);
 const TOKEN=localStorage.getItem("btsp.tok")||Link.rnd(12);
-let K=null,items=[],pc=null,dc=null,connecting=null,failAt=0,fails=0,pumping=false,again=false,retryT=null,sig=null,prep=0,why="";
+let K=null,items=[],pc=null,dc=null,connecting=null,failAt=0,fails=0,pumping=false,again=false,retryT=null,sig=null,why="";
 const acks=new Map();
 const me=localStorage.getItem("btsp.id")||"btsp"+[...crypto.getRandomValues(new Uint8Array(12))].map(x=>x.toString(16).padStart(2,"0")).join("");localStorage.setItem("btsp.id",me);localStorage.setItem("btsp.tok",TOKEN);
 /* photos wait in the phone's own storage until the PC says it has saved them */
 const DB={d:null,open(){return new Promise((ok,no)=>{const r=indexedDB.open("bts-phone",1);r.onupgradeneeded=()=>r.result.createObjectStore("items",{keyPath:"id"});r.onsuccess=()=>{this.d=r.result;ok();};r.onerror=()=>no(r.error);});},
  run(m,f){return new Promise((ok,no)=>{const t=this.d.transaction("items",m),q=f(t.objectStore("items"));t.oncomplete=()=>ok(q&&q.result);t.onerror=()=>no(t.error);t.onabort=()=>no(t.error);});},
  put(x){return this.run("readwrite",s=>s.put(x));},del(id){return this.run("readwrite",s=>s.delete(id));},all(){return this.run("readonly",s=>s.getAll());}};
-async function shrink(src,max,q,type){
- let b;try{b=await createImageBitmap(src,{imageOrientation:"from-image"});}catch(e){b=await new Promise((ok,no)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=()=>no(new Error("ছবি খোলা যায়নি"));i.src=URL.createObjectURL(src);});}
- const s=Math.min(1,max/Math.max(b.width,b.height)),c=document.createElement("canvas");c.width=Math.round(b.width*s);c.height=Math.round(b.height*s);
- const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);x.imageSmoothingQuality="high";x.drawImage(b,0,0,c.width,c.height);b.close&&b.close();
- if(type==="url")return c.toDataURL("image/jpeg",q);const o=await new Promise(r=>c.toBlob(r,"image/jpeg",q));if(!o)throw new Error("ছবি তৈরি করা যায়নি");return o;
+async function decode(src){
+ try{return await createImageBitmap(src,{imageOrientation:"from-image"});}
+ catch(e){const u=URL.createObjectURL(src);try{return await new Promise((ok,no)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=()=>no(new Error("decode"));i.src=u;});}finally{setTimeout(()=>URL.revokeObjectURL(u),30000);}}
+}
+function paint(b,max){const s=Math.min(1,max/Math.max(b.width,b.height)),c=document.createElement("canvas");c.width=Math.round(b.width*s);c.height=Math.round(b.height*s);
+ const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);x.imageSmoothingQuality="high";x.drawImage(b,0,0,c.width,c.height);return c;}
+/* big enough for tiny handwriting (client: keep good resolution), still quick to send */
+async function prepare(x){
+ const b=await decode(x.raw),c=paint(b,3200);b.close&&b.close();
+ const t=paint(c,240);x.thumb=t.toDataURL("image/jpeg",0.7);
+ const o=await new Promise(r=>c.toBlob(r,"image/jpeg",0.84));c.width=c.height=t.width=0; // give the memory back at once
+ if(!o||o.size<2000)throw new Error("encode");return o;
 }
 async function add(files){
- files=[...files];prep+=files.length;draw();
- for(const f of files){
-  try{
-   // big enough for tiny handwriting (client: keep good resolution), still quick to send
-   const blob=await shrink(f,3200,0.9),thumb=await shrink(blob,240,0.7,"url");
-   const n=(+localStorage.getItem("btsp.n")||0)+1;localStorage.setItem("btsp.n",n);
-   const x={id:me+"-"+Date.now().toString(36)+"-"+n,name:"phone-"+String(n).padStart(5,"0")+".jpg",blob,thumb,st:"wait",at:Date.now()};
-   await DB.put(x);items.push(x);
-  }catch(e){alertBar((f.name||"ছবি")+": "+e.message);}
-  prep--;draw();pump();
- }
+ files=[...files];let n=+localStorage.getItem("btsp.n")||0;const fresh=[];
+ for(const f of files){n++;fresh.push({id:me+"-"+Date.now().toString(36)+"-"+n,name:"phone-"+String(n).padStart(5,"0")+".jpg",raw:f,thumb:"",st:"prep",at:Date.now()+fresh.length/1000});}
+ localStorage.setItem("btsp.n",n);items.push(...fresh);draw(); // every chosen photo is on the list from the first moment
+ prepAll();
+ for(const x of fresh)if(x.st==="prep")await keep(x); // survives the phone closing the page
+}
+const keep=x=>DB.put(x).catch(e=>console.warn("store",e));
+let prepping=false;
+async function prepAll(){
+ if(prepping)return;prepping=true;let x;
+ try{while((x=items.find(i=>i.st==="prep"))){
+  let o=null;
+  for(let k=0;k<3&&!o;k++){if(k)await Link.wait(700*k);try{o=await prepare(x);}catch(e){console.warn("prepare",x.name,e);}}
+  if(o){x.blob=o;x.raw=null;x.st="wait";}
+  else{ // the phone cannot open it: send the original and let the PC try
+   try{x.blob=new Blob([await x.raw.arrayBuffer()]);x.isRaw=x.blob.size>0;x.raw=null;x.st=x.isRaw&&x.blob.size<3.9e7?"wait":"bad";}catch(e){x.st="bad";x.raw=null;x.blob=null;}}
+  await keep(x);draw();pump();
+ }}finally{prepping=false;}
 }
 let barT;function alertBar(t){why=t;clearTimeout(barT);barT=setTimeout(()=>{why="";draw();},9000);draw();}
-function got(ids){for(const id of ids){const x=items.find(i=>i.id===id);if(x&&x.st!=="done"){x.st="done";x.blob=null;DB.put(x).catch(()=>{});}const a=acks.get(id);if(a){acks.delete(id);a();}}draw();}
+function got(ids){for(const id of ids){const x=items.find(i=>i.id===id);if(x&&x.st!=="done"){x.st="done";x.blob=x.raw=null;keep(x);}const a=acks.get(id);if(a){acks.delete(id);a();}}draw();}
+let seenPC=0,v2=false,way="";const alive=()=>!v2||Date.now()-seenPC<45000;
 const live=()=>dc&&dc.readyState==="open";
 const cut=new Set(); // cut: tells whoever waits on the connection that it is gone
-function drop(){if(pc){const p=pc;pc=null;dc=null;p.close();}cut.forEach(f=>f());cut.clear();draw();clearTimeout(retryT);retryT=setTimeout(()=>{if(K&&!document.hidden)pump();},1500);}
+function drop(){if(pc){const p=pc;pc=null;dc=null;p.close();}v2=false;way="";cut.forEach(f=>f());cut.clear();draw();clearTimeout(retryT);retryT=setTimeout(()=>{if(K&&!document.hidden)pump();},1500);}
 const gone=()=>new Promise(r=>cut.add(()=>r(null)));
 async function connect(){
  if(live())return "open";if(connecting)return connecting;
@@ -145,9 +169,12 @@ async function connect(){
   try{
    const c=pc=sig.dial(K.topic);
    c.on("close",()=>{if(pc===c)drop();});c.on("error",()=>{if(pc===c)drop();});
-   c.on("data",async t=>{try{const m=await Link.openMsg(K,t);if(m.t==="ack")got(m.ids);}catch(_){}});
+   c.on("data",async t=>{try{const m=await Link.openMsg(K,t);seenPC=Date.now();if(m.t==="ack")got(m.ids);
+    else if(m.t==="hi"){v2=true;got(m.have.filter(id=>items.some(i=>i.id===id)));}
+    else if(m.t==="rx"){const x=items.find(i=>i.id===m.id);if(x&&x.st==="send"&&x.blob){x.pc=Math.min(99,Math.round(m.n/x.blob.size*100));draw();}}
+    else if(m.t==="bad"){const x=items.find(i=>i.id===m.id);if(x){x.st="bad";x.blob=null;keep(x);const a=acks.get(x.id);if(a){acks.delete(x.id);a();}}}}catch(_){}});
    const r=await Promise.race([new Promise(ok=>c.on("open",()=>ok("open"))),absent,lost,Link.wait(20000)]);
-   if(r==="open"){dc=c.dataChannel;return "open";}return r==="nopc"?"nopc":"nodirect";
+   if(r==="open"){dc=c.dataChannel;seenPC=Date.now();const w=()=>pc===c&&Link.route(c.peerConnection).then(v=>{if(pc===c){way=v;draw();}}).catch(()=>{});setTimeout(w,300);setTimeout(w,4000);for(let i=0;i<8&&!v2&&pc===c;i++)await Link.wait(100);return "open";}return r==="nopc"?"nopc":"nodirect";
   }catch(e){console.warn(e);return "net";}
  })();
  let r;try{r=await connecting;}finally{connecting=null;}
@@ -157,13 +184,16 @@ async function connect(){
 const backoff=()=>!fails?0:fails<12?8000:30000; // look for the PC often at first, then less
 let why2="";
 let inAir=0;
-/* resolves when the photo is on its way; the ack arrives later, so several can be in the air */
+/* resolves when the photo is on its way; the ack arrives later, so a few can be in the air */
 async function viaDirect(x){
- const c=dc,lost=gone(),ack=new Promise(r=>acks.set(x.id,()=>r(true)));x.st="send";inAir++;draw();
- const back=()=>{acks.delete(x.id);if(x.st==="send")x.st="wait";inAir--;if(dc===c)drop();draw();};
- try{await Link.sendPhoto(K,c,{id:x.id,name:x.name},x.blob);}catch(e){back();return;}
- const done=Promise.race([ack,lost,Link.wait(120000)]).then(ok=>{if(ok){inAir--;}else back();});
- if(inAir>=4)await Promise.race([done,new Promise(r=>{const t=setInterval(()=>{if(inAir<4){clearInterval(t);r();}},100);})]);
+ if(x.isRaw&&!v2){x.st="bad";x.blob=null;keep(x);draw();return;}
+ const c=dc,ack=new Promise(r=>acks.set(x.id,()=>r(true)));let over=false;const lost=gone().then(()=>{over=true;return null;});x.st="send";x.pc=0;inAir++;draw();
+ const back=()=>{acks.delete(x.id);if(x.st==="send")x.st="wait";x.pc=0;inAir--;if(dc===c)drop();draw();};
+ try{await Link.sendPhoto(K,c,Object.assign({id:x.id,name:x.name},x.isRaw?{raw:1}:{}),x.blob,()=>dc===c&&alive());}catch(e){console.warn("send",e);back();return;}
+ // a slow line is fine as long as the PC keeps answering; an older PC app gives no signs of life, so wait a fixed time there
+ const quiet=(async()=>{const t0=Date.now();while(!over){await Link.wait(2000);if(!alive()||(!v2&&Date.now()-t0>180000))return null;}return null;})();
+ const done=Promise.race([ack,lost,quiet]).then(ok=>{over=true;if(ok)inAir--;else back();});
+ if(inAir>=3)await Promise.race([done,new Promise(r=>{const t=setInterval(()=>{if(inAir<3){clearInterval(t);r();}},100);})]);
 }
 async function pump(){
  if(pumping){again=true;return;}pumping=true;let lock=null;
@@ -171,9 +201,10 @@ async function pump(){
   let x;if(items.some(i=>i.st==="wait"))try{lock=await navigator.wakeLock.request("screen");}catch(_){}
   while((x=items.find(i=>i.st==="wait"))){
    const r=await connect();draw();
-   if(r==="open"){
-    await viaDirect(x);continue;}
-   break;
+   if(r!=="open")break;
+   if(x.st!=="wait")continue; // the PC said meanwhile that it already has this one
+   if(!x.blob){x.st="bad";keep(x);continue;}
+   await viaDirect(x);
   }
   if(!items.some(i=>i.st==="wait"))await connect();
   while(inAir)await Link.wait(150);
@@ -183,24 +214,25 @@ async function pump(){
  clearTimeout(retryT);if(!live()&&!document.hidden)retryT=setTimeout(pump,backoff()+300);
 }
 function draw(){
- const n=s=>items.filter(i=>i.st===s).length,w=n("wait")+n("send"),d=n("done");
+ const n=s=>items.filter(i=>i.st===s).length,w=n("wait")+n("send")+n("prep"),bad=n("bad"),d=n("done");
  const st=$("#st");let k="",t="",s="";
  if(why){k="bad";t=why;}
  else if(!navigator.onLine){k="bad";t="ফোনে ইন্টারনেট নেই";s="ছবি তুলে রাখুন, ইন্টারনেট এলে নিজে থেকেই যাবে।";}
- else if(live()){k="ok";t="✔ কম্পিউটারের সাথে সরাসরি যুক্ত";s=w?"ছবি যাচ্ছে, পেজটা খোলা রাখুন।":"ছবি দিলেই চলে যাবে।";}
+ else if(live()){const slow=way==="relay";k=slow?"warn":"ok";t=slow?"কম্পিউটারের সাথে যুক্ত, কিন্তু ধীর পথে":"✔ কম্পিউটারের সাথে সরাসরি যুক্ত";s=(w?"ছবি যাচ্ছে। শেষ না হওয়া পর্যন্ত পেজটা খোলা রাখুন, স্ক্রিন বন্ধ করবেন না।":"ছবি দিলেই চলে যাবে।")+(slow?" ফোন আর কম্পিউটার একই Wi-Fi-তে আনলে অনেক দ্রুত যাবে।":"");}
  else if(connecting){t="কম্পিউটার খোঁজা হচ্ছে…";}
  else if(why2==="nopc"){k="warn";t="কম্পিউটারে অ্যাপটা খোলা পাওয়া যায়নি";s=w?"কম্পিউটারে অ্যাপ খুলুন, আর এই পেজটা খোলা রাখুন। বাকি ছবি তখন নিজে থেকেই যাবে।":"কম্পিউটারে অ্যাপটা খুলুন।";}
  else if(why2==="nodirect"){k="warn";t="কম্পিউটার চালু আছে, কিন্তু সরাসরি যুক্ত হওয়া গেল না";s="ফোন আর কম্পিউটার একই Wi-Fi-তে আনুন, তারপর এখানে চাপুন। ছবি ফোনে জমা আছে।";}
  else if(why2){k="warn";t="সংযোগ পাওয়া যাচ্ছে না";s="ছবি ফোনে জমা আছে, একটু পর নিজে থেকেই আবার চেষ্টা হবে।";}
  else t="প্রস্তুত হচ্ছে…";
  st.className=k;st.textContent=t;if(s){const e=document.createElement("small");e.textContent=s;st.append(e);}
- $("#sumt").textContent=(prep?`${bn(prep)}টি তৈরি হচ্ছে · `:"")+(items.length?`${bn(d)}/${bn(items.length)} কম্পিউটারে পৌঁছেছে`:prep?"":"এখনো কোনো ছবি দেওয়া হয়নি");
- $("#clr").classList.toggle("hidden",!d);
+ $("#sumt").textContent=(items.length?`${bn(d)}/${bn(items.length)} কম্পিউটারে পৌঁছেছে`+(bad?` · ${bn(bad)}টি খোলা যায়নি, আবার দিন`:""):"এখনো কোনো ছবি দেওয়া হয়নি");
+ $("#clr").classList.toggle("hidden",!d&&!bad);
  const L=$("#list"),want=[...items].reverse();
  for(const e of [...L.children])if(!items.some(i=>i.id===e.dataset.id))e.remove();
- want.forEach((x,i)=>{let e=[...L.children].find(q=>q.dataset.id===x.id);if(!e){e=document.createElement("div");e.dataset.id=x.id;const im=new Image();im.src=x.thumb;im.alt="";e.append(im,document.createElement("b"));}
+ want.forEach((x,i)=>{let e=[...L.children].find(q=>q.dataset.id===x.id);if(!e){e=document.createElement("div");e.dataset.id=x.id;const im=new Image();im.alt="";const p=document.createElement("i");p.className="pg";e.append(im,p,document.createElement("b"));}
+  if(x.thumb&&e.firstChild.src!==x.thumb)e.firstChild.src=x.thumb;e.children[1].style.width=(x.st==="send"?x.pc||0:0)+"%";
   if(L.children[i]!==e)L.insertBefore(e,L.children[i]||null);
-  const u=x.st==="send";e.className="it "+(u?"send":x.st);e.lastChild.textContent=u?"যাচ্ছে…":{wait:"অপেক্ষায়",done:"✔ পৌঁছেছে"}[x.st];});
+  e.className="it "+x.st;e.lastChild.textContent=x.st==="send"?(x.pc?"যাচ্ছে "+bn(x.pc)+"%":"যাচ্ছে…"):{prep:"তৈরি হচ্ছে…",bad:"✖ আবার দিন",wait:"অপেক্ষায়",done:"✔ পৌঁছেছে"}[x.st];});
 }
 async function start(secret){
  localStorage.setItem("btsp.key",secret);if(sig)sig.close();drop();fails=0;failAt=0;why2="";
@@ -217,13 +249,13 @@ const keyOf=s=>{const m=/[#&]k=([\w-]{16,64})/.exec(s||"");return m&&m[1];};
  const k=h||localStorage.getItem("btsp.key");
  $("#cam").onclick=()=>$("#fc").click();$("#gal").onclick=()=>$("#fg").click();
  for(const i of ["#fc","#fg"])$(i).onchange=e=>{const f=[...e.target.files];e.target.value="";add(f);};
- $("#clr").onclick=()=>{items.filter(x=>x.st==="done").forEach(x=>DB.del(x.id));items=items.filter(x=>x.st!=="done");draw();};
+ $("#clr").onclick=()=>{const old=x=>x.st==="done"||x.st==="bad";items.filter(old).forEach(x=>DB.del(x.id));items=items.filter(x=>!old(x));draw();};
  $("#st").onclick=()=>{fails=0;failAt=0;sig&&sig.kick();pump();};
  $("#lnkgo").onclick=()=>{const q=keyOf($("#lnk").value);if(q)start(q);else $("#lnk").placeholder="লিংকটা ঠিক নেই, আবার কপি করুন",$("#lnk").value="";};
  window.addEventListener("hashchange",()=>{const q=keyOf(location.hash);if(q){history.replaceState(null,"",location.pathname);start(q);}});
  window.addEventListener("online",()=>{fails=0;failAt=0;sig&&sig.kick();pump();});window.addEventListener("offline",draw);
  document.addEventListener("visibilitychange",()=>{if(!document.hidden&&K){if(!live()){fails=0;failAt=0;sig.kick();}pump();}});
- window.addEventListener("beforeunload",e=>{if(prep||items.some(x=>x.st==="wait"||x.st==="send")){e.preventDefault();e.returnValue="";}});
- if(k){await start(k);}else $("#pair").classList.remove("hidden");draw();
+ window.addEventListener("beforeunload",e=>{if(items.some(x=>["prep","wait","send"].includes(x.st))){e.preventDefault();e.returnValue="";}});
+ prepAll();if(k){await start(k);}else $("#pair").classList.remove("hidden");draw();
 })();
 </script></body></html>
